@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gpusolver"
+version = "0.0.1"
+description = "NVIDIA Warp based structural FEM solver for material-test inverse identification"
+requires-python = ">=3.10"
+dependencies = ["warp-lang>=1.5", "numpy", "scipy"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
