@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Derived from JAX-FEM (https://github.com/deepmodeling/jax-fem, commit ed15498),
-# tests/benchmarks/hyperelasticity/test_hyper_elasticity.py. Copyright (c) JAX-FEM authors.
+# tests/benchmarks/hyperelasticity/test_hyper_elasticity.py and
+# tests/benchmarks/plasticity/test_plasticity.py. Copyright (c) JAX-FEM authors.
 """JAX-FEM reference solutions for examples/01 and 02 (run inside WSL env jax-fem-env).
 
-Reads out/mesh.npz written by the Warp examples and writes out/jaxfem_{linear,hyper}.npz.
+Reads out/mesh.npz written by the Warp examples and writes out/jaxfem_{linear,hyper,j2}.npz.
 """
 import os
 import sys
@@ -56,6 +57,76 @@ class HyperElasticity(Problem):
         return first_PK_stress
 
 
+class Plasticity(Problem):
+    """Small-strain J2 perfect plasticity (JAX-FEM benchmark, E=70e3, nu=0.3, sig0=250)."""
+    def custom_init(self):
+        self.fe = self.fes[0]
+        self.epsilons_old = np.zeros((len(self.fe.cells), self.fe.num_quads, self.fe.vec, self.dim))
+        self.sigmas_old = np.zeros_like(self.epsilons_old)
+        self.internal_vars = [self.sigmas_old, self.epsilons_old]
+
+    def get_tensor_map(self):
+        return self.get_maps()[1]
+
+    def get_maps(self):
+        def safe_sqrt(x):
+            return np.where(x > 0., np.sqrt(x), 0.)
+
+        def safe_divide(x, y):
+            return np.where(y == 0., 0., x / y)
+
+        def strain(u_grad):
+            return 0.5 * (u_grad + u_grad.T)
+
+        def stress(epsilon):
+            E, nu = 70.e3, 0.3
+            mu = E / (2. * (1. + nu))
+            lmbda = E * nu / ((1 + nu) * (1 - 2 * nu))
+            return lmbda * np.trace(epsilon) * np.eye(self.dim) + 2 * mu * epsilon
+
+        def stress_return_map(u_grad, sigma_old, epsilon_old):
+            sig0 = 250.
+            sigma_trial = stress(strain(u_grad) - epsilon_old) + sigma_old
+            s_dev = sigma_trial - 1. / self.dim * np.trace(sigma_trial) * np.eye(self.dim)
+            s_norm = safe_sqrt(3. / 2. * np.sum(s_dev * s_dev))
+            f_yield = s_norm - sig0
+            f_yield_plus = np.where(f_yield > 0., f_yield, 0.)
+            return sigma_trial - safe_divide(f_yield_plus * s_dev, s_norm)
+        return strain, stress_return_map
+
+    def update_stress_strain(self, sol):
+        u_grads = self.fe.sol_to_grad(sol)
+        strain, srm = self.get_maps()
+        self.sigmas_old = jax.vmap(jax.vmap(srm))(u_grads, self.sigmas_old, self.epsilons_old)
+        self.epsilons_old = jax.vmap(jax.vmap(strain))(u_grads)
+        self.internal_vars = [self.sigmas_old, self.epsilons_old]
+
+
+def run_j2(delta, scales):
+    m = onp.load(os.path.join(OUT, "mesh.npz"))
+    mesh = Mesh(m["points"], m["cells"], ele_type="HEX8")
+    bottom = lambda p: np.isclose(p[2], 0., atol=1e-5)
+    top = lambda p: np.isclose(p[2], LZ, atol=1e-5)
+    zero = lambda p: 0.
+    bc = [[bottom] * 3 + [top] * 3, [0, 1, 2, 0, 1, 2], [zero] * 6]
+    pb = Plasticity(mesh, vec=3, dim=3, ele_type="HEX8", dirichlet_bc_info=bc)
+    is_top = onp.isclose(m["points"][:, 2], LZ)
+    reactions, sol = [], None
+    for s in scales:
+        bc[2][-1] = (lambda d: (lambda p: d))(s * delta)
+        pb.fe.update_Dirichlet_boundary_conditions(bc)
+        opts = {"newton": {"linear": {"spsolve_solver": {}}, "tol": 1e-10}}
+        if sol is not None:
+            opts["newton"]["initial_guess"] = sol
+        sol = solver(pb, opts)
+        f = onp.asarray(pb.compute_residual(sol)[0])     # uses old history = same as converged
+        reactions.append(float(f[is_top, 2].sum()))
+        pb.update_stress_strain(sol[0])
+    onp.savez(os.path.join(OUT, "jaxfem_j2.npz"), u=onp.asarray(sol[0]),
+              reactions=onp.array(reactions))
+    print("[j2] reactions", reactions)
+
+
 def run(cls, E, nu, delta, nsteps, tag):
     m = onp.load(os.path.join(OUT, "mesh.npz"))
     mesh = Mesh(m["points"], m["cells"], ele_type="HEX8")
@@ -81,8 +152,10 @@ def run(cls, E, nu, delta, nsteps, tag):
 
 
 if __name__ == "__main__":
-    which = sys.argv[1:] or ["linear", "hyper"]
+    which = sys.argv[1:] or ["linear", "hyper", "j2"]
     if "linear" in which:
         run(LinearElasticity, 70.0e3, 0.3, 0.003, 1, "linear")
     if "hyper" in which:
         run(HyperElasticity, 1.0e3, 0.3, 0.6, 4, "hyper")
+    if "j2" in which:
+        run_j2(0.03, [0.2, 0.4, 0.6, 0.8, 1.0, 0.7, 0.4, 0.1, -0.2, -0.5])

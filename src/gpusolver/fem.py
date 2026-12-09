@@ -10,6 +10,7 @@ import warp.sparse as wps
 from warp.optim.linear import cg, preconditioner
 
 from .mesh import precompute_hex8
+from .materials import State
 
 f64 = wp.float64
 
@@ -23,6 +24,7 @@ def make_kernels(material):
         return _KERNEL_CACHE[material.name]
     stress = material.stress
     dstress = material.dstress
+    update = material.update
 
     @wp.func
     def deformation_gradient(u: wp.array(dtype=wp.vec3d), cells: wp.array2d(dtype=wp.int32),
@@ -35,10 +37,11 @@ def make_kernels(material):
     @wp.kernel(module="unique")
     def internal_force(u: wp.array(dtype=wp.vec3d), cells: wp.array2d(dtype=wp.int32),
                        dNdX: wp.array3d(dtype=wp.vec3d), JxW: wp.array2d(dtype=f64),
-                       p: wp.array(dtype=f64), f: wp.array(dtype=wp.vec3d)):
+                       state: wp.array2d(dtype=State), p: wp.array(dtype=f64),
+                       f: wp.array(dtype=wp.vec3d)):
         e, q = wp.tid()
         F = deformation_gradient(u, cells, dNdX, e, q)
-        P = stress(F, p)
+        P = stress(F, state[e, q], p)
         w = JxW[e, q]
         for a in range(8):
             wp.atomic_add(f, cells[e, a], (P @ dNdX[e, q, a]) * w)
@@ -46,10 +49,11 @@ def make_kernels(material):
     @wp.kernel(module="unique", enable_backward=False)
     def tangent(u: wp.array(dtype=wp.vec3d), cells: wp.array2d(dtype=wp.int32),
                 dNdX: wp.array3d(dtype=wp.vec3d), JxW: wp.array2d(dtype=f64),
-                p: wp.array(dtype=f64), blk: wp.array2d(dtype=wp.int32),
-                K: wp.array(dtype=wp.mat33d)):
+                state: wp.array2d(dtype=State), p: wp.array(dtype=f64),
+                blk: wp.array2d(dtype=wp.int32), K: wp.array(dtype=wp.mat33d)):
         e, q = wp.tid()
         F = deformation_gradient(u, cells, dNdX, e, q)
+        s = state[e, q]
         w = JxW[e, q]
         e0 = wp.vec3d(f64(1.0), f64(0.0), f64(0.0))
         e1 = wp.vec3d(f64(0.0), f64(1.0), f64(0.0))
@@ -57,16 +61,37 @@ def make_kernels(material):
         nb = int(8)
         for b in range(nb):                      # dynamic loops: keep code size small
             gb = dNdX[e, q, b]
-            dP0 = dstress(F, wp.outer(e0, gb), p)
-            dP1 = dstress(F, wp.outer(e1, gb), p)
-            dP2 = dstress(F, wp.outer(e2, gb), p)
+            dP0 = dstress(F, wp.outer(e0, gb), s, p)
+            dP1 = dstress(F, wp.outer(e1, gb), s, p)
+            dP2 = dstress(F, wp.outer(e2, gb), s, p)
             for a in range(nb):
                 ga = dNdX[e, q, a]
                 Kab = wp.matrix_from_cols(dP0 @ ga, dP1 @ ga, dP2 @ ga) * w
                 wp.atomic_add(K, blk[e, a * 8 + b], Kab)
 
-    _KERNEL_CACHE[material.name] = (internal_force, tangent)
-    return internal_force, tangent
+    @wp.kernel(module="unique", enable_backward=False)
+    def update_state(u: wp.array(dtype=wp.vec3d), cells: wp.array2d(dtype=wp.int32),
+                     dNdX: wp.array3d(dtype=wp.vec3d), state_old: wp.array2d(dtype=State),
+                     p: wp.array(dtype=f64), state_new: wp.array2d(dtype=State)):
+        e, q = wp.tid()
+        F = deformation_gradient(u, cells, dNdX, e, q)
+        state_new[e, q] = update(F, state_old[e, q], p)
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def stress_volume(u: wp.array(dtype=wp.vec3d), cells: wp.array2d(dtype=wp.int32),
+                      dNdX: wp.array3d(dtype=wp.vec3d), JxW: wp.array2d(dtype=f64),
+                      state: wp.array2d(dtype=State), p: wp.array(dtype=f64),
+                      out: wp.array(dtype=wp.mat33d)):
+        # reference-volume integral of the material stress output (1st PK; = sigma for
+        # small-strain models)
+        e, q = wp.tid()
+        F = deformation_gradient(u, cells, dNdX, e, q)
+        P = stress(F, state[e, q], p)
+        wp.atomic_add(out, 0, P * JxW[e, q])
+
+    k = (internal_force, tangent, update_state, stress_volume)
+    _KERNEL_CACHE[material.name] = k
+    return k
 
 
 # ------------------------------------------------------------------ generic kernels
@@ -125,7 +150,9 @@ class SolidProblem:
         self.fixed_np = np.asarray(fixed, bool)
         self.free = wp.array((~self.fixed_np).astype(np.float64), dtype=wp.vec3d, device=d)
         self.fixed = wp.array(self.fixed_np.astype(np.float64), dtype=wp.vec3d, device=d)
-        self._kf, self._kK = make_kernels(material)
+        self._kf, self._kK, self._kupd, self._ksig = make_kernels(material)
+        self.state = wp.zeros((ne, self.nq), dtype=State, device=d)
+        self._state_tmp = wp.zeros_like(self.state)
         self._build_sparsity()
 
     # ---------------------------------------------------------------- sparsity
@@ -159,14 +186,14 @@ class SolidProblem:
         else:
             f.zero_()
         wp.launch(self._kf, dim=(self.mesh.num_cells, self.nq),
-                  inputs=[u, self.cells, self.dNdX, self.JxW, self.params], outputs=[f],
+                  inputs=[u, self.cells, self.dNdX, self.JxW, self.state, self.params], outputs=[f],
                   device=self.device)
         return f
 
     def assemble_tangent(self, u, apply_bc=True):
         self.K.values.zero_()
         wp.launch(self._kK, dim=(self.mesh.num_cells, self.nq),
-                  inputs=[u, self.cells, self.dNdX, self.JxW, self.params, self.blk],
+                  inputs=[u, self.cells, self.dNdX, self.JxW, self.state, self.params, self.blk],
                   outputs=[self.K.values], device=self.device)
         if apply_bc:
             self.apply_bc_to_K()
@@ -206,21 +233,30 @@ class SolidProblem:
 
     # ---------------------------------------------------------------- Newton
     def solve_static(self, u_bc, nsteps=1, tol=1e-9, maxit=25, solver="cg", u0=None,
-                     verbose=True):
+                     verbose=True, scales=None, c=None):
         """Newton-Raphson with linear load stepping of prescribed displacements ``u_bc``.
+
+        ``scales``: optional load-path factors (e.g. loading/unloading); default
+        ``[1/nsteps, 2/nsteps, ..., 1]``. History variables are committed after every
+        converged increment. If ``c`` (nn,3) is given, the weighted reaction sum(c*f_int)
+        of each increment is returned in ``self.reactions``.
 
         Returns displacement ``u`` (wp.array vec3d) and a list of convergence histories.
         """
+        if scales is None:
+            scales = [k / nsteps for k in range(1, nsteps + 1)]
+        nsteps = len(scales)
+        self.reactions = []
         u_bc = np.asarray(u_bc, np.float64)
         u = self.zeros() if u0 is None else u0
         r = self.zeros()
         du = self.zeros()
         hist = []
-        for step in range(1, nsteps + 1):
+        for step, sc in enumerate(scales, start=1):
             # consistent predictor: du_f = -K_ff^-1 K_fc du_c (tangent at converged state)
             un = u.numpy()
             dc = np.zeros_like(un)
-            dc[self.fixed_np] = (step / nsteps) * u_bc[self.fixed_np] - un[self.fixed_np]
+            dc[self.fixed_np] = sc * u_bc[self.fixed_np] - un[self.fixed_np]
             dcw = wp.array(dc, dtype=wp.vec3d, device=self.device)
             self.assemble_tangent(u, apply_bc=False)
             self.mask_free(wps.bsr_mv(self.K, dcw), -1.0, out=r)
@@ -246,6 +282,9 @@ class SolidProblem:
             else:
                 raise RuntimeError(f"Newton did not converge at step {step}: {h[-3:]}")
             hist.append(h)
+            if c is not None:
+                self.reactions.append(float((np.asarray(c) * fn).sum()))
+            self.commit_state(u)
         return u, hist
 
     # ---------------------------------------------------------------- adjoint
@@ -254,7 +293,10 @@ class SolidProblem:
         at an equilibrium state u. ``c`` (nn,3) must be nonzero only on fixed dofs.
 
         dR/dθ = (c - λ)^T ∂f/∂θ  with  K_ff λ_f = K_fc c  (K symmetric).
+        Path-independent materials only (history adjoint: see docs/design.md roadmap).
         """
+        if self.material.path_dependent:
+            raise NotImplementedError("reaction_gradient: path-dependent material")
         c = wp.array(np.asarray(c, np.float64), dtype=wp.vec3d, device=self.device)
         K = self.assemble_tangent(u, apply_bc=False)
         Kc = wps.bsr_mv(K, c)
@@ -269,12 +311,34 @@ class SolidProblem:
         tape = wp.Tape()
         with tape:
             wp.launch(self._kf, dim=(self.mesh.num_cells, self.nq),
-                      inputs=[u, self.cells, self.dNdX, self.JxW, self.params], outputs=[f],
+                      inputs=[u, self.cells, self.dNdX, self.JxW, self.state, self.params], outputs=[f],
                       device=self.device)
         tape.backward(grads={f: wp.array(v, dtype=wp.vec3d, device=self.device)})
         g = self.params.grad.numpy().copy()
         tape.zero()
         return g
+
+    # ---------------------------------------------------------------- history
+    def commit_state(self, u):
+        """Update history variables from converged u (state_old -> state_new)."""
+        wp.launch(self._kupd, dim=(self.mesh.num_cells, self.nq),
+                  inputs=[u, self.cells, self.dNdX, self.state, self.params],
+                  outputs=[self._state_tmp], device=self.device)
+        self.state, self._state_tmp = self._state_tmp, self.state
+
+    def reset_state(self):
+        self.state.zero_()
+
+    def average_stress(self, u):
+        """Reference-volume average of the material stress (1st PK; sigma for small-strain
+        models) at u with the committed history. After ``commit_state(u)`` this returns the
+        converged stress of that increment (the return map from the updated history is
+        elastic)."""
+        out = wp.zeros(1, dtype=wp.mat33d, device=self.device)
+        wp.launch(self._ksig, dim=(self.mesh.num_cells, self.nq),
+                  inputs=[u, self.cells, self.dNdX, self.JxW, self.state, self.params],
+                  outputs=[out], device=self.device)
+        return out.numpy()[0] / float(self.JxW.numpy().sum())
 
     def set_params(self, params):
         self.params.assign(np.asarray(params, np.float64))
